@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     str,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
@@ -26,6 +26,7 @@ use crate::{
     udp_transmit,
 };
 use bytes::{Bytes, BytesMut};
+use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use proto::{
     self as proto, ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent,
@@ -102,7 +103,7 @@ impl Endpoint {
 
     /// Returns relevant stats from this Endpoint
     pub fn stats(&self) -> EndpointStats {
-        self.inner.state.lock().unwrap().stats
+        self.inner.state.lock().stats
     }
 
     /// Helper to construct an endpoint for use with both incoming and outgoing connections
@@ -185,7 +186,7 @@ impl Endpoint {
 
     /// Set the client configuration used by `connect`
     pub fn set_default_client_config(&self, config: ClientConfig) {
-        self.inner.0.state.lock().unwrap().default_client_config = Some(config);
+        self.inner.0.state.lock().default_client_config = Some(config);
     }
 
     /// Connect to a remote endpoint
@@ -197,15 +198,7 @@ impl Endpoint {
     /// May fail immediately due to configuration errors, or in the future if the connection could
     /// not be established.
     pub fn connect(&self, addr: SocketAddr, server_name: &str) -> Result<Connecting, ConnectError> {
-        let Some(config) = self
-            .inner
-            .0
-            .state
-            .lock()
-            .unwrap()
-            .default_client_config
-            .clone()
-        else {
+        let Some(config) = self.inner.0.state.lock().default_client_config.clone() else {
             return Err(ConnectError::NoDefaultClientConfig);
         };
 
@@ -226,7 +219,7 @@ impl Endpoint {
         if self.inner.accept.driver_lost.load(Ordering::Relaxed) {
             return Err(ConnectError::EndpointStopping);
         }
-        let mut endpoint = self.inner.state.lock().unwrap();
+        let mut endpoint = self.inner.state.lock();
         if self.inner.accept.driver_lost.load(Ordering::Relaxed)
             || endpoint.recv_state.connections.close.is_some()
         {
@@ -247,6 +240,10 @@ impl Endpoint {
 
         let sender = endpoint.socket.create_sender();
         endpoint.stats.outgoing_handshakes += 1;
+        self.inner
+            .shared
+            .open_connections
+            .fetch_add(1, Ordering::Relaxed);
         Ok(endpoint
             .recv_state
             .connections
@@ -269,7 +266,7 @@ impl Endpoint {
     /// On error, the old UDP socket is retained.
     pub fn rebind_abstract(&self, socket: Box<dyn AsyncUdpSocket>) -> io::Result<()> {
         let addr = socket.local_addr()?;
-        let mut inner = self.inner.state.lock().unwrap();
+        let mut inner = self.inner.state.lock();
         inner.prev_socket = Some(mem::replace(&mut inner.socket, socket));
         inner.ipv6 = addr.is_ipv6();
 
@@ -293,19 +290,18 @@ impl Endpoint {
         self.inner
             .state
             .lock()
-            .unwrap()
             .inner
             .set_server_config(server_config.map(Arc::new))
     }
 
     /// Get the local `SocketAddr` the underlying socket is bound to
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.state.lock().unwrap().socket.local_addr()
+        self.inner.state.lock().socket.local_addr()
     }
 
     /// Get the number of connections that are currently open
     pub fn open_connections(&self) -> usize {
-        self.inner.state.lock().unwrap().inner.open_connections()
+        self.inner.shared.open_connections.load(Ordering::Relaxed)
     }
 
     /// Close all of this endpoint's connections immediately and cease accepting new connections.
@@ -315,7 +311,7 @@ impl Endpoint {
     /// [`Connection::close()`]: crate::Connection::close
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         let reason = Bytes::copy_from_slice(reason);
-        let mut endpoint = self.inner.state.lock().unwrap();
+        let mut endpoint = self.inner.state.lock();
         endpoint.recv_state.connections.close = Some((error_code, reason.clone()));
         self.inner.accept.close.store(true, Ordering::Relaxed);
         for sender in endpoint.recv_state.connections.senders.values() {
@@ -341,7 +337,7 @@ impl Endpoint {
     pub async fn wait_idle(&self) {
         loop {
             {
-                let endpoint = &mut *self.inner.state.lock().unwrap();
+                let endpoint = &mut *self.inner.state.lock();
                 if endpoint.recv_state.connections.is_empty() {
                     break;
                 }
@@ -385,7 +381,7 @@ impl Future for EndpointDriver {
     type Output = Result<(), io::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut endpoint = self.0.state.lock().unwrap();
+        let mut endpoint = self.0.state.lock();
         if endpoint.driver.is_none() {
             endpoint.driver = Some(cx.waker().clone());
         }
@@ -416,7 +412,7 @@ impl Drop for EndpointDriver {
     fn drop(&mut self) {
         self.0.accept.driver_lost.store(true, Ordering::Relaxed);
         self.0.accept.notify.notify_waiters();
-        let mut endpoint = self.0.state.lock().unwrap();
+        let mut endpoint = self.0.state.lock();
         // Drop all outgoing channels, signaling the termination of the endpoint to the associated
         // connections.
         endpoint.recv_state.connections.senders.clear();
@@ -432,14 +428,8 @@ pub(crate) struct EndpointInner {
 
 impl Drop for EndpointInner {
     fn drop(&mut self) {
-        let state = match self.state.get_mut() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let incoming = match self.accept.incoming.get_mut() {
-            Ok(incoming) => incoming,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let state = self.state.get_mut();
+        let incoming = self.accept.incoming.get_mut();
         for incoming in incoming.drain(..) {
             state.inner.ignore(incoming);
         }
@@ -452,7 +442,7 @@ impl EndpointInner {
         incoming: proto::Incoming,
         server_config: Option<Arc<ServerConfig>>,
     ) -> Result<Connecting, ConnectionError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let mut response_buffer = Vec::new();
         let now = state.runtime.now();
         match state
@@ -463,6 +453,7 @@ impl EndpointInner {
                 state.stats.accepted_handshakes += 1;
                 let sender = state.socket.create_sender();
                 let runtime = state.runtime.clone();
+                self.shared.open_connections.fetch_add(1, Ordering::Relaxed);
                 Ok(state
                     .recv_state
                     .connections
@@ -478,7 +469,7 @@ impl EndpointInner {
     }
 
     pub(crate) fn refuse(&self, incoming: proto::Incoming) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         state.stats.refused_handshakes += 1;
         let mut response_buffer = Vec::new();
         let transmit = state.inner.refuse(incoming, &mut response_buffer);
@@ -486,7 +477,7 @@ impl EndpointInner {
     }
 
     pub(crate) fn retry(&self, incoming: proto::Incoming) -> Result<(), proto::RetryError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let mut response_buffer = Vec::new();
         let transmit = state.inner.retry(incoming, &mut response_buffer)?;
         respond(transmit, &response_buffer, &mut state.sender);
@@ -494,7 +485,7 @@ impl EndpointInner {
     }
 
     pub(crate) fn ignore(&self, incoming: proto::Incoming) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         state.stats.ignored_handshakes += 1;
         state.inner.ignore(incoming);
     }
@@ -539,6 +530,7 @@ impl AcceptState {
 #[derive(Debug)]
 pub(crate) struct Shared {
     idle: Notify,
+    open_connections: AtomicUsize,
     /// Number of live handles that can be used to initiate or handle I/O; excludes the driver
     ref_count: AtomicUsize,
 }
@@ -597,9 +589,12 @@ impl State {
             };
 
             if event.is_drained() {
-                self.recv_state.connections.senders.remove(&ch);
-                if self.recv_state.connections.is_empty() {
-                    shared.idle.notify_waiters();
+                if self.recv_state.connections.senders.remove(&ch).is_some() {
+                    let old = shared.open_connections.fetch_sub(1, Ordering::Relaxed);
+                    debug_assert!(old > 0);
+                    if self.recv_state.connections.is_empty() {
+                        shared.idle.notify_waiters();
+                    }
                 }
             }
             let Some(event) = self.inner.handle_event(ch, event) else {
@@ -743,15 +738,7 @@ impl Future for Accept<'_> {
             {
                 return Poll::Ready(None);
             }
-            if let Some(incoming) = this
-                .endpoint
-                .inner
-                .accept
-                .incoming
-                .lock()
-                .unwrap()
-                .pop_front()
-            {
+            if let Some(incoming) = this.endpoint.inner.accept.incoming.lock().pop_front() {
                 let incoming = Incoming::new(incoming, this.endpoint.inner.clone());
                 return Poll::Ready(Some(incoming));
             }
@@ -786,6 +773,7 @@ impl EndpointRef {
             accept: AcceptState::new(),
             shared: Shared {
                 idle: Notify::new(),
+                open_connections: AtomicUsize::new(0),
                 ref_count: AtomicUsize::new(0),
             },
             state: Mutex::new(State {
@@ -818,7 +806,7 @@ impl Drop for EndpointRef {
             return;
         }
 
-        let endpoint = &mut *self.0.state.lock().unwrap();
+        let endpoint = &mut *self.0.state.lock();
         // If the driver is about to be on its own, ensure it can shut down if the last
         // connection is gone.
         if let Some(task) = endpoint.driver.take() {
@@ -906,7 +894,7 @@ impl RecvState {
                             ) {
                                 Some(DatagramEvent::NewConnection(incoming)) => {
                                     if self.connections.close.is_none() {
-                                        accept.incoming.lock().unwrap().push_back(incoming);
+                                        accept.incoming.lock().push_back(incoming);
                                         accept.notify.notify_waiters();
                                     } else {
                                         let transmit =
