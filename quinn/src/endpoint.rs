@@ -9,7 +9,7 @@ use std::{
     str,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
@@ -179,7 +179,7 @@ impl Endpoint {
     pub fn accept(&self) -> Accept<'_> {
         Accept {
             endpoint: self,
-            notify: self.inner.shared.incoming.notified(),
+            notify: self.inner.accept.notify.notified(),
         }
     }
 
@@ -223,8 +223,13 @@ impl Endpoint {
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<Connecting, ConnectError> {
+        if self.inner.accept.driver_lost.load(Ordering::Relaxed) {
+            return Err(ConnectError::EndpointStopping);
+        }
         let mut endpoint = self.inner.state.lock().unwrap();
-        if endpoint.driver_lost || endpoint.recv_state.connections.close.is_some() {
+        if self.inner.accept.driver_lost.load(Ordering::Relaxed)
+            || endpoint.recv_state.connections.close.is_some()
+        {
             return Err(ConnectError::EndpointStopping);
         }
         if addr.is_ipv6() && !endpoint.ipv6 {
@@ -312,6 +317,7 @@ impl Endpoint {
         let reason = Bytes::copy_from_slice(reason);
         let mut endpoint = self.inner.state.lock().unwrap();
         endpoint.recv_state.connections.close = Some((error_code, reason.clone()));
+        self.inner.accept.close.store(true, Ordering::Relaxed);
         for sender in endpoint.recv_state.connections.senders.values() {
             // Ignoring errors from dropped connections
             let _ = sender.send(ConnectionEvent::Close {
@@ -319,7 +325,7 @@ impl Endpoint {
                 reason: reason.clone(),
             });
         }
-        self.inner.shared.incoming.notify_waiters();
+        self.inner.accept.notify.notify_waiters();
     }
 
     /// Wait for all connections on the endpoint to be cleanly shut down
@@ -386,12 +392,8 @@ impl Future for EndpointDriver {
 
         let now = endpoint.runtime.now();
         let mut keep_going = false;
-        keep_going |= endpoint.drive_recv(cx, now)?;
+        keep_going |= endpoint.drive_recv(cx, now, &self.0.accept)?;
         keep_going |= endpoint.handle_events(cx, &self.0.shared);
-
-        if !endpoint.recv_state.incoming.is_empty() {
-            self.0.shared.incoming.notify_waiters();
-        }
 
         if self.0.shared.ref_count.load(Ordering::Relaxed) == 0
             && endpoint.recv_state.connections.is_empty()
@@ -412,9 +414,9 @@ impl Future for EndpointDriver {
 
 impl Drop for EndpointDriver {
     fn drop(&mut self) {
+        self.0.accept.driver_lost.store(true, Ordering::Relaxed);
+        self.0.accept.notify.notify_waiters();
         let mut endpoint = self.0.state.lock().unwrap();
-        endpoint.driver_lost = true;
-        self.0.shared.incoming.notify_waiters();
         // Drop all outgoing channels, signaling the termination of the endpoint to the associated
         // connections.
         endpoint.recv_state.connections.senders.clear();
@@ -424,7 +426,24 @@ impl Drop for EndpointDriver {
 #[derive(Debug)]
 pub(crate) struct EndpointInner {
     pub(crate) state: Mutex<State>,
+    pub(crate) accept: AcceptState,
     pub(crate) shared: Shared,
+}
+
+impl Drop for EndpointInner {
+    fn drop(&mut self) {
+        let state = match self.state.get_mut() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let incoming = match self.accept.incoming.get_mut() {
+            Ok(incoming) => incoming,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for incoming in incoming.drain(..) {
+            state.inner.ignore(incoming);
+        }
+    }
 }
 
 impl EndpointInner {
@@ -493,22 +512,44 @@ pub(crate) struct State {
     driver: Option<Waker>,
     ipv6: bool,
     events: mpsc::UnboundedReceiver<(ConnectionHandle, EndpointEvent)>,
-    driver_lost: bool,
     runtime: Arc<dyn Runtime>,
     stats: EndpointStats,
     default_client_config: Option<ClientConfig>,
 }
 
 #[derive(Debug)]
+pub(crate) struct AcceptState {
+    incoming: Mutex<VecDeque<proto::Incoming>>,
+    notify: Notify,
+    close: AtomicBool,
+    driver_lost: AtomicBool,
+}
+
+impl AcceptState {
+    fn new() -> Self {
+        Self {
+            incoming: Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+            close: AtomicBool::new(false),
+            driver_lost: AtomicBool::new(false),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct Shared {
-    incoming: Notify,
     idle: Notify,
     /// Number of live handles that can be used to initiate or handle I/O; excludes the driver
     ref_count: AtomicUsize,
 }
 
 impl State {
-    fn drive_recv(&mut self, cx: &mut Context<'_>, now: Instant) -> Result<bool, io::Error> {
+    fn drive_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+        accept: &AcceptState,
+    ) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
         if let Some(socket) = &mut self.prev_socket {
@@ -518,6 +559,7 @@ impl State {
                 &mut self.inner,
                 &mut **socket,
                 &mut self.sender,
+                accept,
                 &*self.runtime,
                 now,
             );
@@ -530,6 +572,7 @@ impl State {
             &mut self.inner,
             &mut *self.socket,
             &mut self.sender,
+            accept,
             &*self.runtime,
             now,
         );
@@ -573,14 +616,6 @@ impl State {
         }
 
         true
-    }
-}
-
-impl Drop for State {
-    fn drop(&mut self) {
-        for incoming in self.recv_state.incoming.drain(..) {
-            self.inner.ignore(incoming);
-        }
     }
 }
 
@@ -698,27 +733,37 @@ impl Future for Accept<'_> {
     type Output = Option<Incoming>;
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
-        let mut endpoint = this.endpoint.inner.state.lock().unwrap();
-        if endpoint.driver_lost {
-            return Poll::Ready(None);
-        }
-        if let Some(incoming) = endpoint.recv_state.incoming.pop_front() {
-            // Release the mutex lock on endpoint so cloning it doesn't deadlock
-            drop(endpoint);
-            let incoming = Incoming::new(incoming, this.endpoint.inner.clone());
-            return Poll::Ready(Some(incoming));
-        }
-        if endpoint.recv_state.connections.close.is_some() {
-            return Poll::Ready(None);
-        }
         loop {
+            if this
+                .endpoint
+                .inner
+                .accept
+                .driver_lost
+                .load(Ordering::Relaxed)
+            {
+                return Poll::Ready(None);
+            }
+            if let Some(incoming) = this
+                .endpoint
+                .inner
+                .accept
+                .incoming
+                .lock()
+                .unwrap()
+                .pop_front()
+            {
+                let incoming = Incoming::new(incoming, this.endpoint.inner.clone());
+                return Poll::Ready(Some(incoming));
+            }
+            if this.endpoint.inner.accept.close.load(Ordering::Relaxed) {
+                return Poll::Ready(None);
+            }
             match this.notify.as_mut().poll(ctx) {
-                // `state` lock ensures we didn't race with readiness
                 Poll::Pending => return Poll::Pending,
                 // Spurious wakeup, get a new future
                 Poll::Ready(()) => this
                     .notify
-                    .set(this.endpoint.inner.shared.incoming.notified()),
+                    .set(this.endpoint.inner.accept.notify.notified()),
             }
         }
     }
@@ -738,8 +783,8 @@ impl EndpointRef {
         let recv_state = RecvState::new(sender, socket.max_receive_segments(), &inner);
         let sender = socket.create_sender();
         Self(Arc::new(EndpointInner {
+            accept: AcceptState::new(),
             shared: Shared {
-                incoming: Notify::new(),
                 idle: Notify::new(),
                 ref_count: AtomicUsize::new(0),
             },
@@ -751,7 +796,6 @@ impl EndpointRef {
                 ipv6,
                 events,
                 driver: None,
-                driver_lost: false,
                 recv_state,
                 runtime,
                 stats: EndpointStats::default(),
@@ -792,7 +836,6 @@ impl std::ops::Deref for EndpointRef {
 
 /// State directly involved in handling incoming packets
 struct RecvState {
-    incoming: VecDeque<proto::Incoming>,
     connections: ConnectionSet,
     recv_buf: Box<[u8]>,
     recv_limiter: WorkLimiter,
@@ -816,7 +859,6 @@ impl RecvState {
                 sender,
                 close: None,
             },
-            incoming: VecDeque::new(),
             recv_buf: recv_buf.into(),
             recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
         }
@@ -828,6 +870,7 @@ impl RecvState {
         endpoint: &mut proto::Endpoint,
         socket: &mut dyn AsyncUdpSocket,
         sender: &mut Pin<Box<dyn UdpSender>>,
+        accept: &AcceptState,
         runtime: &dyn Runtime,
         now: Instant,
     ) -> Result<PollProgress, io::Error> {
@@ -863,7 +906,8 @@ impl RecvState {
                             ) {
                                 Some(DatagramEvent::NewConnection(incoming)) => {
                                     if self.connections.close.is_none() {
-                                        self.incoming.push_back(incoming);
+                                        accept.incoming.lock().unwrap().push_back(incoming);
+                                        accept.notify.notify_waiters();
                                     } else {
                                         let transmit =
                                             endpoint.refuse(incoming, &mut response_buffer);
@@ -916,7 +960,6 @@ impl RecvState {
 impl fmt::Debug for RecvState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecvState")
-            .field("incoming", &self.incoming)
             .field("connections", &self.connections)
             // recv_buf too large
             .field("recv_limiter", &self.recv_limiter)
