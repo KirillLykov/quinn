@@ -5,7 +5,10 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        OnceLock,
+        Arc,
+    },
     task::{Context, Poll, Waker, ready},
 };
 
@@ -1003,7 +1006,7 @@ impl State {
 
         loop {
             // Retry the last transmit, or get a new one.
-            let t = match self.buffered_transmit.take() {
+            let mut t = match self.buffered_transmit.take() {
                 Some(t) => t,
                 None => {
                     self.send_buffer.clear();
@@ -1028,6 +1031,28 @@ impl State {
                 // Retry after a future wakeup
                 self.buffered_transmit = Some(t);
                 return Ok(false);
+            }
+
+            // Debug-only test hook: force a single-datagram transmit into a synthetic GSO batch
+            // by repeating the same datagram payload N times.
+            //
+            // Enable with QUINN_FORCE_SEGMENTS=<N>, where N >= 2.
+            // This intentionally distorts transport behavior and MUST NOT be used in production.
+            if t.segment_size.is_none() {
+                if let Some(forced_segments) = force_segments_from_env(max_datagrams) {
+                    let segment_size = t.size;
+                    if let Some(forced_size) = segment_size.checked_mul(forced_segments) {
+                        self.send_buffer
+                            .reserve(segment_size.saturating_mul(forced_segments.saturating_sub(1)));
+                        for _ in 1..forced_segments {
+                            self.send_buffer.extend_from_within(..segment_size);
+                        }
+                        t.segment_size = Some(segment_size);
+                        t.size = forced_size;
+                        // Count the additional synthetic datagrams against this transmit budget.
+                        transmits += forced_segments.saturating_sub(1);
+                    }
+                }
             }
 
             let len = t.size;
@@ -1325,3 +1350,27 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
 const MAX_TRANSMIT_SEGMENTS: usize = 10;
+
+// Environment variable used by a debug test hook to force GSO-style segmentation.
+const FORCE_SEGMENTS_ENV: &str = "QUINN_FORCE_SEGMENTS";
+
+#[cfg(not(wasm_browser))]
+fn force_segments_from_env(max_datagrams: usize) -> Option<usize> {
+    static FORCE_SEGMENTS: OnceLock<Option<usize>> = OnceLock::new();
+
+    let configured = *FORCE_SEGMENTS.get_or_init(|| {
+        std::env::var(FORCE_SEGMENTS_ENV)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&segments| segments >= 2)
+    });
+
+    configured
+        .map(|segments| segments.min(max_datagrams).min(MAX_TRANSMIT_SEGMENTS))
+        .filter(|&segments| segments >= 2)
+}
+
+#[cfg(wasm_browser)]
+fn force_segments_from_env(_max_datagrams: usize) -> Option<usize> {
+    None
+}
